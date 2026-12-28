@@ -1,0 +1,10 @@
+[Unit]
+Description=Copy all Patreon Posts into Audiobookshelf
+Wants=network-online.target
+After=network-online.target remote-fs.target
+
+[Service]
+Type=oneshot
+# A oneshot has no start timeout by default. Stop a run that hangs.
+TimeoutStartSec=36h
+ExecStart=/usr/local/bin/patreon2audiobookshelf full

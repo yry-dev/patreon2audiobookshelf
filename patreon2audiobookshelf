@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Copy the audio of Patreon Posts into an Audiobookshelf podcast library.
+# Each Campaign maps to one Show folder. Each Media Item becomes one Episode.
+set -uo pipefail
+
+usage() {
+    echo "Usage: patreon2audiobookshelf recent|full" >&2
+    echo "  recent  Check the newest 20 Posts of each Campaign." >&2
+    echo "  full    Check every Post of each Campaign (the Backfill)." >&2
+    echo "Set PAB_CONFIG to read a different config file." >&2
+    exit 2
+}
+
+[[ $# -eq 1 ]] || usage
+case $1 in
+    recent) playlist_end=20 ;;
+    full) playlist_end= ;;
+    *) usage ;;
+esac
+mode=$1
+# PAB_PLAYLIST_END limits the Posts for each Campaign. Use it for tests only.
+playlist_end=${PAB_PLAYLIST_END:-$playlist_end}
+
+CONFIG=${PAB_CONFIG:-/etc/patreon2audiobookshelf/config}
+LIBRARY=/mnt/nas/audio/podcasts
+CAMPAIGNS=/etc/patreon2audiobookshelf/campaigns
+COOKIES=/etc/patreon2audiobookshelf/cookies.txt
+ARCHIVE=/var/lib/patreon2audiobookshelf/archive.txt
+LOCK_FILE=/run/lock/patreon2audiobookshelf.lock
+FFMPEG_DIR=/usr/share/audiobookshelf
+YTDLP=/usr/local/bin/yt-dlp
+NTFY_URL=
+UPDATE_YTDLP=yes
+
+failures=()
+fail() { echo "ERROR: $*" >&2; failures+=("$*"); }
+
+notify_and_exit() {
+    [[ ${#failures[@]} -eq 0 ]] && exit 0
+    local body
+    body=$(printf '%s\n' "${failures[@]:0:5}")
+    [[ ${#failures[@]} -gt 5 ]] && body+=$'\n'"$(( ${#failures[@]} - 5 )) more errors are in the journal."
+    [[ -z $NTFY_URL ]] && exit 1
+    curl -fsS -m 30 -H "Title: Patreon sync failed ($mode)" --data-raw "$body" "$NTFY_URL" >/dev/null ||
+        echo "ERROR: Cannot send the ntfy message." >&2
+    exit 1
+}
+
+# shellcheck source=/dev/null
+if [[ ! -r $CONFIG ]]; then
+    fail "Cannot read the config file $CONFIG."
+elif ! source "$CONFIG"; then
+    fail "The config file $CONFIG has an error."
+fi
+
+# A stopped run (for example, at the systemd start timeout) sends the ntfy message.
+trap 'fail "The run was stopped by SIGTERM."; notify_and_exit' TERM
+
+exec 9>"$LOCK_FILE" || { fail "Cannot open the lock file $LOCK_FILE."; notify_and_exit; }
+if [[ $mode == recent ]]; then
+    flock -n 9 || exit 0
+elif ! flock -w 7200 9; then
+    fail "Another run held the lock for 2 hours. This full run did not start."
+    notify_and_exit
+fi
+
+[[ -r $COOKIES ]] || fail "Cannot read the cookie file $COOKIES."
+[[ -r $CAMPAIGNS ]] || fail "Cannot read the Campaigns file $CAMPAIGNS."
+[[ -d $LIBRARY/.incoming ]] || fail "The folder $LIBRARY/.incoming does not exist."
+[[ ${#failures[@]} -eq 0 ]] || notify_and_exit
+# yt-dlp cannot tell a Locked Post from an expired login, so check the login first.
+code=$(curl -sS -o /dev/null -w '%{http_code}' -m 60 -b "$COOKIES" \
+    'https://www.patreon.com/api/current_user?fields%5Buser%5D=full_name')
+if [[ $code != 200 ]]; then
+    fail "Patreon did not accept the login in $COOKIES (HTTP $code). Export a new cookie file."
+    notify_and_exit
+fi
+mkdir -p "$(dirname "$ARCHIVE")"
+
+if [[ $UPDATE_YTDLP == yes ]]; then
+    "$YTDLP" --update-to nightly || echo "Cannot update yt-dlp. The run continues with the current version." >&2
+fi
+
+# Write the Campaign image as cover.jpg if the Show folder has no cover.
+add_cover() {
+    local url=$1 dir=$2 tmp image f
+    for f in "$dir"/cover.*; do [[ -e $f ]] && return; done
+    tmp="$LIBRARY/.incoming/cover-$$"
+    # This ffmpeg build cannot read https, so curl downloads the image first.
+    image=$("$YTDLP" --cookies "$COOKIES" --flat-playlist --playlist-items 0 \
+        --no-warnings -O "playlist:%(thumbnail)s" -- "$url" </dev/null) && [[ -n $image ]] &&
+        curl -fsS -m 60 --proto =https -o "$tmp.img" "$image" &&
+        "$FFMPEG_DIR/ffmpeg" -nostdin -loglevel error -y -i "$tmp.img" -frames:v 1 "$tmp.jpg" &&
+        mv -n "$tmp.jpg" "$dir/cover.jpg" ||
+        echo "Cannot write cover.jpg for $dir. The run continues." >&2
+    rm -f "$tmp.img" "$tmp.jpg"
+}
+
+output=$(mktemp)
+trap 'rm -f "$output"' EXIT
+
+while read -r url show || [[ -n $url ]]; do
+    url=${url%$'\r'} show=${show%$'\r'}
+    [[ -z $url || $url == \#* ]] && continue
+    if [[ -z $show || $show == */* || $show == .* ]]; then
+        fail "The Campaign $url needs a Show folder name with no / and no leading dot."
+        continue
+    fi
+    echo "Campaign $url -> Show '$show'"
+    # In a template, % and : have a special meaning. Escape them in the Show name.
+    # The empty field makes yt-dlp read a one-word name as text, not as a field name.
+    album=${show//%/%%}
+    album=${album//:/\\:}
+    args=(
+        --cookies "$COOKIES" --ffmpeg-location "$FFMPEG_DIR"
+        --download-archive "$ARCHIVE"
+        --ignore-errors --no-overwrites --no-post-overwrites
+        --no-progress --color never --windows-filenames
+        --sleep-requests 1 --sleep-interval 20 --max-sleep-interval 60
+        -x --audio-format "wav>mp3" --audio-quality 2
+        --embed-metadata --embed-thumbnail --convert-thumbnails jpg
+        -P "home:$LIBRARY/$show" -P "temp:$LIBRARY/.incoming"
+        -o "%(timestamp>%Y-%m-%d)s %(title).100B [%(id)s].%(ext)s"
+        # Audiobookshelf reads the Episode date only from a full ISO time.
+        # The comment and description tags get the Post text and the Post URL.
+        # yt-dlp also writes the Post text to synopsis. An empty value removes it.
+        --parse-metadata "%(timestamp>%Y-%m-%dT%H\:%M\:%SZ)s:%(meta_date)s"
+        --parse-metadata $'%(description&{}\n\n|)s%(webpage_url)s:(?s)(?P<meta_comment>.+)'
+        --parse-metadata "meta_comment:(?s)(?P<meta_description>.+)"
+        --parse-metadata ":(?P<meta_synopsis>)"
+        --parse-metadata "uploader:%(meta_artist)s"
+        --parse-metadata "uploader:%(meta_album_artist)s"
+        --parse-metadata "$album%(pab_empty|)s:%(meta_album)s"
+    )
+    [[ -n $playlist_end ]] && args+=(--playlist-end "$playlist_end")
+
+    "$YTDLP" "${args[@]}" -- "$url" </dev/null 2>&1 | tee "$output"
+    status=${PIPESTATUS[0]}
+
+    while IFS= read -r line; do
+        line=${line#ERROR: }
+        case $line in
+            *"You do not have access to this post"*) echo "Skip (Locked Post): $line" ;;
+            *"No supported media found in this post"*) echo "Skip (no Media Item): $line" ;;
+            *) fail "$show: $line" ;;
+        esac
+    done < <(grep '^ERROR:' "$output")
+    # yt-dlp exits 1 after any ERROR line, also for a Locked Post. A higher status
+    # (2 for a bad option, 128 or more for a signal) or a traceback is a failure.
+    if (( status > 1 )) || grep -q '^Traceback' "$output" ||
+        { (( status == 1 )) && ! grep -q '^ERROR:' "$output"; }; then
+        fail "$show: yt-dlp stopped with exit status $status."
+    fi
+    [[ -d $LIBRARY/$show ]] && add_cover "$url" "$LIBRARY/$show"
+done <"$CAMPAIGNS"
+
+notify_and_exit

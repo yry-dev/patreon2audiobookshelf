@@ -1,0 +1,4 @@
+# One Campaign on each line: the Campaign URL, then the Show folder name.
+# The Show folder name can contain spaces. Do not use : or other characters
+# that the network share does not allow.
+https://www.patreon.com/cw/ExampleCreator/posts Example Show

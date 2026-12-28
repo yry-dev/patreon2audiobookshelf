@@ -1,0 +1,28 @@
+# Settings for patreon2audiobookshelf. The script sources this file.
+# Each line shows the default. Remove the # to change a setting.
+
+# The Audiobookshelf podcast library. It must contain a .incoming folder.
+#LIBRARY=/mnt/nas/audio/podcasts
+
+# The list of Campaigns and their Show folders.
+#CAMPAIGNS=/etc/patreon2audiobookshelf/campaigns
+
+# The Patreon login cookies, in Netscape format. Keep this file at mode 600.
+#COOKIES=/etc/patreon2audiobookshelf/cookies.txt
+
+# The list of Media Items that already have an Episode.
+#ARCHIVE=/var/lib/patreon2audiobookshelf/archive.txt
+
+# The lock file that stops two runs at the same time.
+#LOCK_FILE=/run/lock/patreon2audiobookshelf.lock
+
+# The folder that holds ffmpeg and ffprobe.
+#FFMPEG_DIR=/usr/share/audiobookshelf
+
+# The yt-dlp program, and whether to update it to nightly before each run.
+#YTDLP=/usr/local/bin/yt-dlp
+#UPDATE_YTDLP=yes
+
+# The ntfy topic that gets one message when a run fails.
+# If this is empty, the tool sends no message.
+#NTFY_URL=https://ntfy.example.com/mytopic
